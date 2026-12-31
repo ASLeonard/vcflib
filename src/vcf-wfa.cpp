@@ -188,13 +188,14 @@ struct AnchorSplit {
 void find_unique_mem_splits(
     const std::string& ref,
     const std::string& alt,
-    RefAnchorIndex& idx,
+    const RefAnchorIndex& table_idx,
+    RefAnchorIndex& scratch_idx,
     std::vector<AnchorSplit>& splits)
 {
     splits.clear();
-    if (idx.table.empty() || alt.size() < ANCHOR_MIN_MEM || ref.size() < ANCHOR_MIN_MEM) return;
+    if (table_idx.table.empty() || alt.size() < ANCHOR_MIN_MEM || ref.size() < ANCHOR_MIN_MEM) return;
 
-    auto& hits = idx.hits;
+    auto& hits = scratch_idx.hits;
     hits.clear();
     hits.reserve(std::min(ref.size(), alt.size()) / 16);
 
@@ -211,7 +212,7 @@ void find_unique_mem_splits(
         if (++valid >= ANCHOR_K) {
             const uint64_t h = mix64(key);
             if ((h & ANCHOR_SAMPLE_MASK) == 0) {
-                int32_t rpos = lookup_ref_anchor(idx, key, h);
+                int32_t rpos = lookup_ref_anchor(table_idx, key, h);
                 if (rpos >= 0) {
                     hits.push_back(AnchorHit{key, static_cast<uint32_t>(rpos), static_cast<uint32_t>(j + 1 - ANCHOR_K)});
                 }
@@ -242,9 +243,9 @@ void find_unique_mem_splits(
     });
 
     const size_t nh = hits.size();
-    auto& tails = idx.tails;
-    auto& tail_idx = idx.tail_idx;
-    auto& prev = idx.prev;
+    auto& tails = scratch_idx.tails;
+    auto& tail_idx = scratch_idx.tail_idx;
+    auto& prev = scratch_idx.prev;
     tails.clear();
     tail_idx.clear();
     prev.assign(nh, -1);
@@ -265,7 +266,7 @@ void find_unique_mem_splits(
         if (pos > 0) prev[i] = static_cast<ssize_t>(tail_idx[pos - 1]);
     }
 
-    auto& chain = idx.chain;
+    auto& chain = scratch_idx.chain;
     chain.clear();
     for (ssize_t cur = static_cast<ssize_t>(tail_idx.back()); cur != -1; cur = prev[cur]) {
         chain.push_back(static_cast<size_t>(cur));
@@ -617,6 +618,307 @@ static void rotate_insertions_before_mismatches(vector<VariantAllele>& variants)
 // Returns map of [REF,ALTs] with attached VariantAllele records
 
 
+void WfaVariant::prepare_wfa_ref_context(
+    wavefront_aligner_attr_t* wfaParams,
+    int invKmerLen,
+    int invMinLen,
+    WfaThreadCache* cache_for_reuse,
+    WfaSharedRefContext& ctx) const {
+    ctx.local_sketch_fwd.clear();
+    ctx.local_sketch_rev.clear();
+    ctx.ref_sketch_fwd_ptr = &ctx.local_sketch_fwd;
+    ctx.ref_sketch_rev_ptr = &ctx.local_sketch_rev;
+
+    if (invKmerLen && ref.size() >= (size_t)invKmerLen
+        && ref.size() >= (size_t)invMinLen) {
+        if (cache_for_reuse && cache_for_reuse->last_inv_kmer == invKmerLen
+            && cache_for_reuse->last_inv_min == invMinLen
+            && cache_for_reuse->last_ref == ref) {
+            ctx.ref_sketch_fwd_ptr = &cache_for_reuse->ref_sketch_fwd;
+            ctx.ref_sketch_rev_ptr = &cache_for_reuse->ref_sketch_rev;
+        } else {
+            std::vector<rkmh::hash_t> fwd = rkmh::hash_sequence(
+                ref.c_str(), ref.size(), invKmerLen, ref.size() - invKmerLen + 1);
+            string fer = reverse_complement(ref);
+            std::vector<rkmh::hash_t> rev = rkmh::hash_sequence(
+                fer.c_str(), fer.size(), invKmerLen, fer.size() - invKmerLen + 1);
+            if (cache_for_reuse) {
+                cache_for_reuse->last_ref = ref;
+                cache_for_reuse->last_inv_kmer = invKmerLen;
+                cache_for_reuse->last_inv_min = invMinLen;
+                cache_for_reuse->ref_sketch_fwd = std::move(fwd);
+                cache_for_reuse->ref_sketch_rev = std::move(rev);
+                ctx.ref_sketch_fwd_ptr = &cache_for_reuse->ref_sketch_fwd;
+                ctx.ref_sketch_rev_ptr = &cache_for_reuse->ref_sketch_rev;
+            } else {
+                ctx.local_sketch_fwd = std::move(fwd);
+                ctx.local_sketch_rev = std::move(rev);
+                ctx.ref_sketch_fwd_ptr = &ctx.local_sketch_fwd;
+                ctx.ref_sketch_rev_ptr = &ctx.local_sketch_rev;
+            }
+        }
+    }
+
+    if (wfaParams && wfaParams->distance_metric == gap_affine_2p) {
+        ctx.hb_pen.init(
+            wfaParams->affine2p_penalties.match,
+            wfaParams->affine2p_penalties.mismatch,
+            wfaParams->affine2p_penalties.gap_opening1,
+            wfaParams->affine2p_penalties.gap_extension1,
+            wfaParams->affine2p_penalties.gap_opening2,
+            wfaParams->affine2p_penalties.gap_extension2);
+    }
+
+    ctx.need_anchor_index = false;
+    if (ref.size() >= 1024) {
+        const size_t min_alt = (ref.size() >= 4096) ? 512 : 4096;
+        for (const auto& a : alt) {
+            if (a.size() >= min_alt) {
+                ctx.need_anchor_index = true;
+                break;
+            }
+        }
+    }
+    if (ctx.need_anchor_index) {
+        RefAnchorIndex& aidx = cache_for_reuse ? cache_for_reuse->anchor_index : ctx.local_anchor_table;
+        build_ref_anchor_index(ref, aidx);
+        ctx.anchor_table_ptr = &aidx;
+    } else {
+        ctx.anchor_table_ptr = nullptr;
+    }
+}
+
+bool WfaVariant::wfa_align_single_alt(
+    const std::string& alternate,
+    const WfaSharedRefContext& ctx,
+    bool includePreviousBaseForIndels,
+    wavefront_aligner_attr_t* wfaParams,
+    int invKmerLen,
+    int invMinLen,
+    int threads,
+    bool debug,
+    WfaThreadCache* cache,
+    std::vector<VariantAllele>& out_variants,
+    bool& out_is_inv) const {
+
+    const string& reference_M = ref;
+    const std::vector<rkmh::hash_t>& ref_sketch_fwd = *ctx.ref_sketch_fwd_ptr;
+    const std::vector<rkmh::hash_t>& ref_sketch_rev = *ctx.ref_sketch_rev_ptr;
+
+    bool checked_inv = false;
+    bool is_inv = false;
+    // get the alt/ref mapping in inversion space
+    if (invKmerLen && alternate.size() >= invKmerLen
+        && alternate.size() >= invMinLen
+        && ref.size() >= invKmerLen
+        && ref.size() >= invMinLen
+        && max((int)ref.size(), (int)alt.size()) > invMinLen) {
+        checked_inv = true;
+        // check if it's more likely for us to align as an inversion
+        auto alt_sketch = rkmh::hash_sequence(
+            alternate.c_str(), alternate.size(), invKmerLen, alternate.size()-invKmerLen+1);
+        if (rkmh::compare(alt_sketch, ref_sketch_fwd, invKmerLen)
+            > rkmh::compare(alt_sketch, ref_sketch_rev, invKmerLen)) {
+            is_inv = true;
+        }
+    }
+    out_is_inv = is_inv;
+
+    if (is_inv) {
+        // Do not realign and just annotate that there is an inversion
+        out_variants.push_back(VariantAllele(ref, alternate, position));
+    } else {
+        const string& alternateQuery_M = alternate;
+
+        string cigar;
+        vector<pair<int, char> > cigarData;
+        std::vector<AnchorSplit> anchor_splits;
+        std::vector<char> hb_buf;
+        RefAnchorIndex local_scratch;
+        RefAnchorIndex& scratch_idx = cache ? cache->anchor_index : local_scratch;
+
+        if (ctx.need_anchor_index && ctx.anchor_table_ptr != nullptr &&
+            ((reference_M.size() >= 4096 && alternateQuery_M.size() >= 512) ||
+             (reference_M.size() >= 1024 && alternateQuery_M.size() >= 4096))) {
+            find_unique_mem_splits(reference_M, alternateQuery_M, *ctx.anchor_table_ptr, scratch_idx, anchor_splits);
+        }
+
+        if (anchor_splits.empty()) {
+            align_interval_exact(
+                reference_M.c_str(), reference_M.size(),
+                alternateQuery_M.c_str(), alternateQuery_M.size(),
+                false, wfaParams, ctx.hb_pen, threads, cache, cigarData, hb_buf);
+        } else {
+            size_t prev_r = 0;
+            size_t prev_a = 0;
+            for (const auto& sp : anchor_splits) {
+                align_interval_exact(
+                    reference_M.c_str() + prev_r, sp.r_split - prev_r,
+                    alternateQuery_M.c_str() + prev_a, sp.a_split - prev_a,
+                    true, wfaParams, ctx.hb_pen, threads, cache, cigarData, hb_buf);
+                prev_r = sp.r_split;
+                prev_a = sp.a_split;
+            }
+            align_interval_exact(
+                reference_M.c_str() + prev_r, reference_M.size() - prev_r,
+                alternateQuery_M.c_str() + prev_a, alternateQuery_M.size() - prev_a,
+                false, wfaParams, ctx.hb_pen, threads, cache, cigarData, hb_buf);
+        }
+
+        if (debug) {
+            cigar = joinCigar(cigarData);
+            cerr << "biWF= " << position << ":" << cigar << ":" << reference_M << "," << alternateQuery_M << endl;
+        }
+
+        if (cigarData.size() == 0) {
+            cerr << "Algorithm error: CIGAR is empty for "
+                << "ref " << reference_M << ","
+                << "allele " << alternateQuery_M << endl;
+
+            exit(1);
+        }
+
+        // now left align!
+        //
+        // TODO: currently broken! it seems to mess up our indel alleles (they become length 0 on ref or alt)
+        //stablyLeftAlign(alternateQuery_M, reference_M, cigarData, 5, true);
+
+        if (debug) {
+            cigar = joinCigar(cigarData);
+            cerr << position << ":" << cigar << ":" << reference_M << "," << alternateQuery_M << endl;
+        }
+
+        // Walk the CIGAR for one alternate and build up variantAlleles
+        vector<VariantAllele> &variants = out_variants;
+        int altpos = 0;
+        int refpos = 0;
+
+        for (auto e: cigarData) {
+            int  mlen  = e.first;  // CIGAR matchlen
+            char mtype = e.second; // CIGAR matchtype
+
+            switch (mtype) {
+            case 'I': // CIGAR INSERT
+            {
+                auto allele = VariantAllele("",
+                                            alternate.substr(altpos, mlen),
+                                            refpos + position);
+                // inject insertion from allele
+                if (variants.size() && variants.back().is_pure_indel()) {
+                    variants.back() = variants.back() + allele;
+                } else {
+                    variants.push_back(allele);
+                }
+                altpos += mlen;
+            }
+            break;
+            case 'D': // CIGAR DELETE
+            {
+                auto allele = VariantAllele(ref.substr(refpos, mlen),
+                                            "", refpos + position);
+                // inject deletion from ref
+                if (variants.size() && variants.back().is_pure_indel()) {
+                    variants.back() = variants.back() + allele;
+                } else {
+                    variants.push_back(allele);
+                }
+                refpos += mlen;
+            }
+            break;
+            case 'M': // CIGAR match and variant
+            case 'X':
+                variants.push_back(VariantAllele(ref.substr(refpos, mlen),
+                                                alternate.substr(altpos, mlen),
+                                                refpos + position));
+                refpos += mlen;
+                altpos += mlen;
+                break;
+            case 'S': // S operations specify segments at the start
+                    // and/or end of the query that do not appear in
+                    // a local alignment
+                refpos += mlen;
+                altpos += mlen;
+                break;
+
+            default: // Ignore N, H
+                cerr << "Hit unexpected CIGAR " << mtype << " in " << endl;
+                cerr << "pos: " << position << endl;
+                cerr << "cigar: " << cigar << endl;
+                cerr << "ref:   " << reference_M << endl;
+                cerr << "allele:" << alternateQuery_M << endl;
+                if (debug) exit(1);
+                break;
+            } // switch mtype
+        }
+        peel_block_edges(variants);
+        rotate_insertions_before_mismatches(variants);
+        if (includePreviousBaseForIndels) {
+            for (uint64_t i = 0; i < variants.size(); ++i) {
+                auto& v = variants[i];
+                if (v.is_pure_indel()) {
+                    if (i == 0) { // special case, we're at the beginning
+                        // do we have a next allele?
+                        if (i == variants.size()-1) {
+                            // if not-- panic
+                            cerr << "allele base fail: no subsequent alleles to indel" << endl;
+                            cerr << v << endl;
+                            cerr << "variant at " << position << endl;
+                            exit(1);
+                        }
+                        // else
+                        // while the next allele is an indel
+                        auto j = i+1;
+                        while (j < variants.size()
+                            // stop when we have sequence in both ref or alt
+                            && v.is_pure_indel()) {
+                            auto& q = variants[j++];
+                            // merge with us
+                            take_anchor_from_next(v, q);
+                        }
+                        // panic if we reach the end of the variants
+                        if (j == variants.size() && v.is_pure_indel()) {
+                            cerr << "allele base fail: can't get an additional base next" << endl;
+                            cerr << v << endl;
+                            cerr << "variant at " << position << endl;
+                            exit(1);
+                        }
+                    } else {
+                        // while the next allele is an indel
+                        int j = i-1; // i is guaranteed >=1
+                        while (j >= 0
+                            // stop when we have sequence in both ref or alt
+                            && v.is_pure_indel()) {
+                            auto& q = variants[j--];
+                            // move the middle base between the alleles
+                            // to be at the start of v
+                            // or merge if both are pure indels
+                            take_anchor_from_prev(q, v);
+                        }
+                        // panic if we reach the end of the variants
+                        if (j <= 0 && v.is_pure_indel()) {
+                            cerr << "allele base fail: can't get an additional base prev" << endl;
+                            cerr << v << endl;
+                            cerr << "variant at " << position << endl;
+                            exit(1);
+                        }
+                        // while the previous allele is an indel
+                        // merge with us
+                        // stop when we have sequence in both ref or alt
+                        // if allele we reach is a positional match
+                        // panic if we reach the start of the variants
+
+                    }
+                    // try to get the previous reference or alternate base
+                    // continue until the
+                    // we first check if we have an indel just before us
+                    // if so, we need to merge this into the same allele and go further back
+                }
+            }
+        }
+    }
+    return checked_inv;
+}
+
 map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
     bool includePreviousBaseForIndels,
     bool useMNPs,
@@ -651,280 +953,18 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
         return variantAlleles;
     }
 
-    const string& reference_M = ref;
+    WfaSharedRefContext ctx;
+    prepare_wfa_ref_context(wfaParams, invKmerLen, invMinLen, cache, ctx);
 
-    std::vector<rkmh::hash_t> local_sketch_fwd;
-    std::vector<rkmh::hash_t> local_sketch_rev;
-    const std::vector<rkmh::hash_t>* ref_sketch_fwd_ptr = &local_sketch_fwd;
-    const std::vector<rkmh::hash_t>* ref_sketch_rev_ptr = &local_sketch_rev;
-
-    if (invKmerLen && ref.size() >= (size_t)invKmerLen
-        && ref.size() >= (size_t)invMinLen) {
-        if (cache && cache->last_inv_kmer == invKmerLen && cache->last_inv_min == invMinLen
-            && cache->last_ref == ref) {
-            ref_sketch_fwd_ptr = &cache->ref_sketch_fwd;
-            ref_sketch_rev_ptr = &cache->ref_sketch_rev;
-        } else {
-            local_sketch_fwd = rkmh::hash_sequence(
-                ref.c_str(), ref.size(), invKmerLen, ref.size()-invKmerLen+1);
-            string fer = reverse_complement(ref);
-            local_sketch_rev = rkmh::hash_sequence(
-                fer.c_str(), fer.size(), invKmerLen, fer.size()-invKmerLen+1);
-            if (cache) {
-                cache->last_ref = ref;
-                cache->last_inv_kmer = invKmerLen;
-                cache->last_inv_min = invMinLen;
-                cache->ref_sketch_fwd = std::move(local_sketch_fwd);
-                cache->ref_sketch_rev = std::move(local_sketch_rev);
-                ref_sketch_fwd_ptr = &cache->ref_sketch_fwd;
-                ref_sketch_rev_ptr = &cache->ref_sketch_rev;
-            }
-        }
-    }
-
-    const std::vector<rkmh::hash_t>& ref_sketch_fwd = *ref_sketch_fwd_ptr;
-    const std::vector<rkmh::hash_t>& ref_sketch_rev = *ref_sketch_rev_ptr;
-
-    HirschbergPenalties hb_pen;
-    if (wfaParams && wfaParams->distance_metric == gap_affine_2p) {
-        hb_pen.init(
-            wfaParams->affine2p_penalties.match,
-            wfaParams->affine2p_penalties.mismatch,
-            wfaParams->affine2p_penalties.gap_opening1,
-            wfaParams->affine2p_penalties.gap_extension1,
-            wfaParams->affine2p_penalties.gap_opening2,
-            wfaParams->affine2p_penalties.gap_extension2);
-    }
-
-    bool need_anchor_index = false;
-    if (reference_M.size() >= 1024) {
-        const size_t min_alt = (reference_M.size() >= 4096) ? 512 : 4096;
-        for (const auto& a : alt) {
-            if (a.size() >= min_alt) {
-                need_anchor_index = true;
-                break;
-            }
-        }
-    }
-    RefAnchorIndex local_anchor_idx;
-    if (need_anchor_index) {
-        RefAnchorIndex& aidx = cache ? cache->anchor_index : local_anchor_idx;
-        build_ref_anchor_index(reference_M, aidx);
-    }
-    RefAnchorIndex& active_anchor_idx = cache ? cache->anchor_index : local_anchor_idx;
-    std::vector<AnchorSplit> anchor_splits;
-    std::vector<char> hb_buf;
-
-// #pragma omp parallel for
     for (const auto& alternate: alt) { // iterate ALT strings
-        pair<vector<VariantAllele>, bool>& _v = variantAlleles[alternate];
+        pair<vector<VariantAllele>, bool>& slot = variantAlleles[alternate];
         bool is_inv = false;
-        // get the alt/ref mapping in inversion space
-        if (invKmerLen && alternate.size() >= invKmerLen
-            && alternate.size() >= invMinLen
-            && ref.size() >= invKmerLen
-            && ref.size() >= invMinLen
-            && max((int)ref.size(), (int)alt.size()) > invMinLen) {
-            // check if it's more likely for us to align as an inversion
-            auto alt_sketch = rkmh::hash_sequence(
-                alternate.c_str(), alternate.size(), invKmerLen, alternate.size()-invKmerLen+1);
-            if (rkmh::compare(alt_sketch, ref_sketch_fwd, invKmerLen)
-                > rkmh::compare(alt_sketch, ref_sketch_rev, invKmerLen)) {
-                is_inv = true;
-            }
-            variantAlleles[alternate]; // create slot
-            variantAlleles[alternate].second = is_inv;
-        }
-
-        if (is_inv) {
-            // Do not realign and just annotate that there is an inversion
-            variantAlleles[alternate].first.push_back(VariantAllele(ref, alternate, position));
-        } else {
-            const string& alternateQuery_M = alternate;
-
-            string cigar;
-            vector<pair<int, char> > cigarData;
-
-            if (need_anchor_index &&
-                ((reference_M.size() >= 4096 && alternateQuery_M.size() >= 512) ||
-                 (reference_M.size() >= 1024 && alternateQuery_M.size() >= 4096))) {
-                find_unique_mem_splits(reference_M, alternateQuery_M, active_anchor_idx, anchor_splits);
-            } else {
-                anchor_splits.clear();
-            }
-
-            if (anchor_splits.empty()) {
-                align_interval_exact(
-                    reference_M.c_str(), reference_M.size(),
-                    alternateQuery_M.c_str(), alternateQuery_M.size(),
-                    false, wfaParams, hb_pen, threads, cache, cigarData, hb_buf);
-            } else {
-                size_t prev_r = 0;
-                size_t prev_a = 0;
-                for (const auto& sp : anchor_splits) {
-                    align_interval_exact(
-                        reference_M.c_str() + prev_r, sp.r_split - prev_r,
-                        alternateQuery_M.c_str() + prev_a, sp.a_split - prev_a,
-                        true, wfaParams, hb_pen, threads, cache, cigarData, hb_buf);
-                    prev_r = sp.r_split;
-                    prev_a = sp.a_split;
-                }
-                align_interval_exact(
-                    reference_M.c_str() + prev_r, reference_M.size() - prev_r,
-                    alternateQuery_M.c_str() + prev_a, alternateQuery_M.size() - prev_a,
-                    false, wfaParams, hb_pen, threads, cache, cigarData, hb_buf);
-            }
-
-            if (debug) {
-                cigar = joinCigar(cigarData);
-                cerr << "biWF= " << position << ":" << cigar << ":" << reference_M << "," << alternateQuery_M << endl;
-            }
-
-            if (cigarData.size() == 0) {
-                cerr << "Algorithm error: CIGAR is empty for "
-                    << "ref " << reference_M << ","
-                    << "allele " << alternateQuery_M << endl;
-
-                exit(1);
-            }
-
-            // now left align!
-            //
-            // TODO: currently broken! it seems to mess up our indel alleles (they become length 0 on ref or alt)
-            //stablyLeftAlign(alternateQuery_M, reference_M, cigarData, 5, true);
-
-            if (debug) {
-                cigar = joinCigar(cigarData);
-                cerr << position << ":" << cigar << ":" << reference_M << "," << alternateQuery_M << endl;
-            }
-
-            // Walk the CIGAR for one alternate and build up variantAlleles
-            vector<VariantAllele> &variants = variantAlleles[alternate].first;
-            int altpos = 0;
-            int refpos = 0;
-
-            for (auto e: cigarData) {
-                int  mlen  = e.first;  // CIGAR matchlen
-                char mtype = e.second; // CIGAR matchtype
-
-                switch (mtype) {
-                case 'I': // CIGAR INSERT
-                {
-                    auto allele = VariantAllele("",
-                                                alternate.substr(altpos, mlen),
-                                                refpos + position);
-                    // inject insertion from allele
-                    if (variants.size() && variants.back().is_pure_indel()) {
-                        variants.back() = variants.back() + allele;
-                    } else {
-                        variants.push_back(allele);
-                    }
-                    altpos += mlen;
-                }
-                break;
-                case 'D': // CIGAR DELETE
-                {
-                    auto allele = VariantAllele(ref.substr(refpos, mlen),
-                                                "", refpos + position);
-                    // inject deletion from ref
-                    if (variants.size() && variants.back().is_pure_indel()) {
-                        variants.back() = variants.back() + allele;
-                    } else {
-                        variants.push_back(allele);
-                    }
-                    refpos += mlen;
-                }
-                break;
-                case 'M': // CIGAR match and variant
-                case 'X':
-                    variants.push_back(VariantAllele(ref.substr(refpos, mlen),
-                                                    alternate.substr(altpos, mlen),
-                                                    refpos + position));
-                    refpos += mlen;
-                    altpos += mlen;
-                    break;
-                case 'S': // S operations specify segments at the start
-                        // and/or end of the query that do not appear in
-                        // a local alignment
-                    refpos += mlen;
-                    altpos += mlen;
-                    break;
-
-                default: // Ignore N, H
-                    cerr << "Hit unexpected CIGAR " << mtype << " in " << endl;
-                    cerr << "pos: " << position << endl;
-                    cerr << "cigar: " << cigar << endl;
-                    cerr << "ref:   " << reference_M << endl;
-                    cerr << "allele:" << alternateQuery_M << endl;
-                    if (debug) exit(1);
-                    break;
-                } // switch mtype
-            }
-            peel_block_edges(variants);
-            rotate_insertions_before_mismatches(variants);
-            if (includePreviousBaseForIndels) {
-                for (uint64_t i = 0; i < variants.size(); ++i) {
-                    auto& v = variants[i];
-                    if (v.is_pure_indel()) {
-                        if (i == 0) { // special case, we're at the beginning
-                            // do we have a next allele?
-                            if (i == variants.size()-1) {
-                                // if not-- panic
-                                cerr << "allele base fail: no subsequent alleles to indel" << endl;
-                                cerr << v << endl;
-                                cerr << "variant at " << position << endl;
-                                exit(1);
-                            }
-                            // else
-                            // while the next allele is an indel
-                            auto j = i+1;
-                            while (j < variants.size()
-                                // stop when we have sequence in both ref or alt
-                                && v.is_pure_indel()) {
-                                auto& q = variants[j++];
-                                // merge with us
-                                take_anchor_from_next(v, q);
-                            }
-                            // panic if we reach the end of the variants
-                            if (j == variants.size() && v.is_pure_indel()) {
-                                cerr << "allele base fail: can't get an additional base next" << endl;
-                                cerr << v << endl;
-                                cerr << "variant at " << position << endl;
-                                exit(1);
-                            }
-                        } else {
-                            // while the next allele is an indel
-                            int j = i-1; // i is guaranteed >=1
-                            while (j >= 0
-                                // stop when we have sequence in both ref or alt
-                                && v.is_pure_indel()) {
-                                auto& q = variants[j--];
-                                // move the middle base between the alleles
-                                // to be at the start of v
-                                // or merge if both are pure indels
-                                take_anchor_from_prev(q, v);
-                            }
-                            // panic if we reach the end of the variants
-                            if (j <= 0 && v.is_pure_indel()) {
-                                cerr << "allele base fail: can't get an additional base prev" << endl;
-                                cerr << v << endl;
-                                cerr << "variant at " << position << endl;
-                                exit(1);
-                            }
-                            // while the previous allele is an indel
-                            // merge with us
-                            // stop when we have sequence in both ref or alt
-                            // if allele we reach is a positional match
-                            // panic if we reach the start of the variants
-
-                        }
-                        // try to get the previous reference or alternate base
-                        // continue until the
-                        // we first check if we have an indel just before us
-                        // if so, we need to merge this into the same allele and go further back
-                    }
-                }
-            }
+        const bool checked_inv = wfa_align_single_alt(
+            alternate, ctx, includePreviousBaseForIndels,
+            wfaParams, invKmerLen, invMinLen, threads, debug, cache,
+            slot.first, is_inv);
+        if (checked_inv) {
+            slot.second = is_inv;
         }
     }
 

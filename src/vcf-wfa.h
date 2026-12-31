@@ -77,12 +77,55 @@ struct WfaThreadCache {
     }
 };
 
+struct WfaSharedRefContext {
+    std::vector<uint32_t> local_sketch_fwd;
+    std::vector<uint32_t> local_sketch_rev;
+    const std::vector<uint32_t>* ref_sketch_fwd_ptr = nullptr;
+    const std::vector<uint32_t>* ref_sketch_rev_ptr = nullptr;
+    HirschbergPenalties hb_pen;
+    bool need_anchor_index = false;
+    RefAnchorIndex local_anchor_table;
+    const RefAnchorIndex* anchor_table_ptr = nullptr;
+
+    void clear() {
+        local_sketch_fwd.clear();
+        local_sketch_fwd.shrink_to_fit();
+        local_sketch_rev.clear();
+        local_sketch_rev.shrink_to_fit();
+        ref_sketch_fwd_ptr = nullptr;
+        ref_sketch_rev_ptr = nullptr;
+        need_anchor_index = false;
+        local_anchor_table.clear();
+        anchor_table_ptr = nullptr;
+    }
+};
+
 class WfaVariant : public Variant
 {
 
 public:
     WfaVariant(VariantCallFile& v) : Variant(v)
       { };
+
+    void prepare_wfa_ref_context(
+           wavefront_aligner_attr_t* wfaParams,
+           int invKmerLen,
+           int invMinLen,
+           WfaThreadCache* cache_for_reuse,
+           WfaSharedRefContext& ctx) const;
+
+    bool wfa_align_single_alt(
+           const std::string& alternate,
+           const WfaSharedRefContext& ctx,
+           bool includePreviousBaseForIndels,
+           wavefront_aligner_attr_t* wfaParams,
+           int invKmerLen,
+           int invMinLen,
+           int threads,
+           bool debug,
+           WfaThreadCache* cache,
+           std::vector<VariantAllele>& out_variants,
+           bool& out_is_inv) const;
 
     map<string, pair<vector<VariantAllele>,bool> > wfa_parsedAlternates(
            bool includePreviousBaseForIndels = false,
